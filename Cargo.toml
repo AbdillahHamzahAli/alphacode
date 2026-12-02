@@ -1,0 +1,12 @@
+[package]
+name = "alphacode"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gpui = "0.2.2"
+# Not used directly. gpui 0.2.2 indirectly depends on xattr 0.2.3, which uses
+# `libc::ENOATTR`; libc 0.2.190 removed that constant on Linux. Pinning libc to
+# the last compatible version keeps the build working. Remove this line once a
+# newer gpui no longer pulls in xattr 0.2.
+libc = "=0.2.189"
