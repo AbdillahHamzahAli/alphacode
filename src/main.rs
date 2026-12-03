@@ -3,6 +3,7 @@ mod cursor;
 mod editor;
 mod file_tree;
 mod keymap;
+mod syntax;
 mod workspace;
 
 use std::path::{Path, PathBuf};

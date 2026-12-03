@@ -3,7 +3,10 @@ use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use tree_sitter::{InputEdit, Point};
 use unicode_segmentation::UnicodeSegmentation;
+
+use crate::syntax::{Highlight, Syntax};
 
 pub const TAB_WIDTH: usize = 4;
 
@@ -48,6 +51,7 @@ pub struct Buffer {
     redo_stack: Vec<Transaction>,
     next_id: u64,
     saved_id: u64,
+    syntax: Option<Syntax>,
 }
 
 impl Buffer {
@@ -59,6 +63,7 @@ impl Buffer {
         let path = path.as_ref();
         let text = fs::read_to_string(path)?;
         let mut buffer = Self::from_text(&text);
+        buffer.syntax = Syntax::for_path(path, &buffer.lines);
         buffer.path = Some(path.to_path_buf());
         Ok(buffer)
     }
@@ -72,6 +77,7 @@ impl Buffer {
             redo_stack: Vec::new(),
             next_id: 1,
             saved_id: 0,
+            syntax: None,
         }
     }
 
@@ -89,6 +95,9 @@ impl Buffer {
 
     pub fn save_as(&mut self, path: PathBuf) -> io::Result<()> {
         fs::write(&path, self.lines.join(self.line_ending))?;
+        if self.path.as_ref() != Some(&path) {
+            self.syntax = Syntax::for_path(&path, &self.lines);
+        }
         self.path = Some(path);
         self.saved_id = self.state_id();
         Ok(())
@@ -110,6 +119,13 @@ impl Buffer {
 
     pub fn line_len(&self, row: usize) -> usize {
         self.line(row).map_or(0, str::len)
+    }
+
+    pub fn highlights(&self, rows: Range<usize>) -> Vec<Vec<(Range<usize>, Highlight)>> {
+        match &self.syntax {
+            Some(syntax) => syntax.highlights(&self.lines, rows),
+            None => vec![Vec::new(); rows.len()],
+        }
     }
 
     pub fn is_modified(&self) -> bool {
@@ -260,6 +276,8 @@ impl Buffer {
 
     fn replace(&mut self, range: Range<Position>, text: &str) -> Position {
         let Range { start, end } = range;
+        let start_byte = self.byte_offset(start);
+        let old_end_byte = self.byte_offset(end);
         let text_after_end = self.lines[end.row][end.column..].to_string();
         let mut new_lines = text.split('\n');
         self.lines[start.row].truncate(start.column);
@@ -269,8 +287,31 @@ impl Buffer {
         self.lines.splice(start.row + 1..=end.row, new_lines);
         let cursor = Position::new(row, self.lines[row].len());
         self.lines[row].push_str(&text_after_end);
+        if let Some(syntax) = &mut self.syntax {
+            let edit = InputEdit {
+                start_byte,
+                old_end_byte,
+                new_end_byte: start_byte + text.len(),
+                start_position: point(start),
+                old_end_position: point(end),
+                new_end_position: point(cursor),
+            };
+            syntax.edit(&edit, &self.lines);
+        }
         cursor
     }
+
+    fn byte_offset(&self, position: Position) -> usize {
+        let preceding_lines: usize = self.lines[..position.row]
+            .iter()
+            .map(|line| line.len() + 1)
+            .sum();
+        preceding_lines + position.column
+    }
+}
+
+fn point(position: Position) -> Point {
+    Point::new(position.row, position.column)
 }
 
 fn end_after(start: Position, text: &str) -> Position {
@@ -598,6 +639,95 @@ mod tests {
             "one\r\ntwo\r\nthree\r\n"
         );
         fs::remove_file(path).unwrap();
+    }
+
+    fn open_with_text(name: &str, text: &str) -> Buffer {
+        let path = temp_path(name);
+        fs::write(&path, text).unwrap();
+        let buffer = Buffer::open(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        buffer
+    }
+
+    fn highlight_at(buffer: &Buffer, row: usize, needle: &str) -> Option<Highlight> {
+        let start = buffer.line(row).unwrap().find(needle).unwrap();
+        let end = start + needle.len();
+        buffer.highlights(row..row + 1)[0]
+            .iter()
+            .find(|(range, _)| range.start <= start && end <= range.end)
+            .map(|&(_, highlight)| highlight)
+    }
+
+    fn assert_matches_fresh_parse(buffer: &Buffer) {
+        let rows = 0..buffer.line_count();
+        let fresh = open_with_text("fresh-parse.rs", &text_of(buffer));
+        let highlights = buffer.highlights(rows.clone());
+        assert!(highlights.iter().any(|spans| !spans.is_empty()));
+        assert_eq!(highlights, fresh.highlights(rows), "{}", text_of(buffer));
+    }
+
+    #[test]
+    fn edits_undo_and_redo_reparse_the_syntax_tree() {
+        let mut buffer = open_with_text("reparse.rs", "fn f() {\n    let x = 1;\n}");
+        assert_eq!(highlight_at(&buffer, 1, "1"), Some(Highlight::Constant));
+
+        buffer.edit(
+            Position::new(1, 12)..Position::new(1, 13),
+            "\"a\"",
+            EditKind::Other,
+        );
+        assert_eq!(buffer.line(1), Some("    let x = \"a\";"));
+        assert_eq!(highlight_at(&buffer, 1, "\"a\""), Some(Highlight::String));
+
+        buffer.undo();
+        assert_eq!(highlight_at(&buffer, 1, "1"), Some(Highlight::Constant));
+        buffer.redo();
+        assert_eq!(highlight_at(&buffer, 1, "\"a\""), Some(Highlight::String));
+    }
+
+    #[test]
+    fn multiline_edits_highlight_like_a_fresh_parse() {
+        let mut buffer = open_with_text(
+            "multiline.rs",
+            "fn a() {}\nfn b() {\n    let s = \"x\";\n}\nfn c() { 1 }\nfn d() {}",
+        );
+        let edits = [
+            (Position::new(1, 0)..Position::new(4, 0), ""),
+            (Position::new(1, 3)..Position::new(1, 3), "/* \u{e9}\n*/ "),
+            (Position::new(0, 9)..Position::new(2, 3), "\nfn e"),
+        ];
+        for (range, text) in edits {
+            buffer.edit(range, text, EditKind::Other);
+            assert_matches_fresh_parse(&buffer);
+        }
+        while buffer.undo().is_some() {
+            assert_matches_fresh_parse(&buffer);
+        }
+    }
+
+    #[test]
+    fn plain_text_and_untitled_buffers_have_no_highlights() {
+        let untitled = Buffer::from_text("fn main() {}\n");
+        assert_eq!(untitled.highlights(0..2), vec![vec![], vec![]]);
+        let notes = open_with_text("notes.txt", "fn main() {}\n");
+        assert_eq!(notes.highlights(0..2), vec![vec![], vec![]]);
+    }
+
+    #[test]
+    fn save_as_picks_the_language_of_the_new_path() {
+        let (rust_path, text_path) = (temp_path("save-as.rs"), temp_path("save-as.txt"));
+        let mut buffer = Buffer::from_text("fn main() {}");
+
+        buffer.save_as(rust_path.clone()).unwrap();
+        assert_eq!(highlight_at(&buffer, 0, "fn"), Some(Highlight::Keyword));
+        insert(&mut buffer, Position::new(0, 0), "// ", EditKind::Other);
+        buffer.save().unwrap();
+        assert_eq!(highlight_at(&buffer, 0, "fn"), Some(Highlight::Comment));
+
+        buffer.save_as(text_path.clone()).unwrap();
+        assert_eq!(buffer.highlights(0..1), vec![vec![]]);
+        fs::remove_file(rust_path).unwrap();
+        fs::remove_file(text_path).unwrap();
     }
 
     #[test]

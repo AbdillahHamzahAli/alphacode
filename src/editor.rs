@@ -7,10 +7,12 @@ use gpui::{
     ScrollStrategy, Stateful, UniformListScrollHandle, Window, div, font, prelude::*, px, rgb,
     uniform_list,
 };
+use gpui::{HighlightStyle, StyledText};
 
 use crate::buffer::{Buffer, EditKind, Position, TAB_WIDTH};
 use crate::cursor::{Cursor, Motion};
 use crate::keymap::*;
+use crate::syntax::Highlight;
 
 const FONT: &str = "Fira Code";
 const FONT_SIZE: f32 = 14.;
@@ -30,6 +32,20 @@ const CURSOR: u32 = 0x528bff;
 const SELECTION_BACKGROUND: u32 = 0x264f78;
 const STATUS_BAR_BACKGROUND: u32 = 0x2b2d31;
 const STATUS_BAR_TEXT: u32 = 0x9da0a6;
+
+fn highlight_color(highlight: Highlight) -> u32 {
+    match highlight {
+        Highlight::Attribute | Highlight::Constant | Highlight::Number => 0xd19a66,
+        Highlight::Comment => 0x7f848e,
+        Highlight::Escape | Highlight::Operator => 0x56b6c2,
+        Highlight::Function => 0x61afef,
+        Highlight::Keyword => 0xc678dd,
+        Highlight::Property => 0xe06c75,
+        Highlight::Punctuation => 0xabb2bf,
+        Highlight::String => 0x98c379,
+        Highlight::Type => 0xe5c07b,
+    }
+}
 
 pub struct Editor {
     buffer: Buffer,
@@ -311,12 +327,22 @@ impl Editor {
         cx.notify();
     }
 
-    fn render_line(&self, row: usize, char_width: Pixels, show_cursor: bool) -> Stateful<Div> {
-        let text = self
-            .buffer
-            .line(row)
-            .unwrap_or_default()
-            .replace('\t', &" ".repeat(TAB_WIDTH));
+    fn render_line(
+        &self,
+        row: usize,
+        highlights: &[(std::ops::Range<usize>, Highlight)],
+        char_width: Pixels,
+        show_cursor: bool,
+    ) -> Stateful<Div> {
+        let line = self.buffer.line(row).unwrap_or_default();
+        let text = StyledText::new(line.replace('\t', &" ".repeat(TAB_WIDTH))).with_highlights(
+            highlights.iter().map(|(range, highlight)| {
+                (
+                    expanded_column(line, range.start)..expanded_column(line, range.end),
+                    HighlightStyle::from(rgb(highlight_color(*highlight))),
+                )
+            }),
+        );
         let is_cursor_row = row == self.cursor.head().row;
         let cursor_x = char_width * self.buffer.display_column(self.cursor.head()) as f32;
 
@@ -442,7 +468,11 @@ impl Render for Editor {
             "editor-lines",
             self.buffer.line_count(),
             cx.processor(move |editor, rows: std::ops::Range<usize>, _, _| {
-                rows.map(|row| editor.render_line(row, char_width, show_cursor))
+                let highlights = editor.buffer.highlights(rows.clone());
+                rows.zip(highlights)
+                    .map(|(row, highlights)| {
+                        editor.render_line(row, &highlights, char_width, show_cursor)
+                    })
                     .collect::<Vec<_>>()
             }),
         )
@@ -533,6 +563,14 @@ fn monospace_char_width(window: &Window) -> Pixels {
         .advance(font_id, px(FONT_SIZE), 'm')
         .map(|size| size.width)
         .unwrap_or(px(FONT_SIZE * 0.6))
+}
+
+fn expanded_column(line: &str, column: usize) -> usize {
+    let tabs = line.as_bytes()[..column]
+        .iter()
+        .filter(|&&byte| byte == b'\t')
+        .count();
+    column + tabs * (TAB_WIDTH - 1)
 }
 
 fn rows_per_page(window: &Window) -> usize {
@@ -642,6 +680,17 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "abc!");
         assert!(!modified(&editor, cx));
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn highlight_columns_shift_past_expanded_tabs() {
+        let line = "\tlet\tx";
+        let expanded = line.replace('\t', &" ".repeat(TAB_WIDTH));
+        let let_keyword = expanded_column(line, 1)..expanded_column(line, 4);
+        let x = expanded_column(line, 5)..expanded_column(line, 6);
+        assert_eq!(&expanded[let_keyword], "let");
+        assert_eq!(&expanded[x], "x");
+        assert_eq!(expanded_column(line, line.len()), expanded.len());
     }
 
     #[test]
