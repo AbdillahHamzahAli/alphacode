@@ -7,6 +7,7 @@ use gpui::{
 
 use crate::editor::{Editor, EditorEvent};
 use crate::file_tree::{FileTree, Row};
+use crate::keymap::{ToggleSidebar, WORKSPACE_CONTEXT};
 
 const SIDEBAR_WIDTH: f32 = 240.;
 const ROW_HEIGHT: f32 = 22.;
@@ -43,6 +44,11 @@ impl Workspace {
             scroll_handle: UniformListScrollHandle::new(),
             _editor_events: editor_events,
         }
+    }
+
+    fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_visible = !self.sidebar_visible;
+        cx.notify();
     }
 
     fn click_row(&mut self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
@@ -131,6 +137,8 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .key_context(WORKSPACE_CONTEXT)
+            .on_action(cx.listener(Self::toggle_sidebar))
             .size_full()
             .flex()
             .when(self.sidebar_visible, |workspace| {
@@ -223,6 +231,20 @@ mod tests {
         click_row(1, cx);
         assert_eq!(editor_path(&workspace, cx), Some(dir.0.join("src/main.rs")));
         assert_eq!(editor_text(cx).as_deref(), Some("src/main.rs"));
+    }
+
+    #[gpui::test]
+    fn ctrl_b_toggles_the_sidebar(cx: &mut TestAppContext) {
+        let dir = TempDir::new("workspace-toggle", &["notes.txt"]);
+        let (workspace, cx) = open_workspace(dir.0.clone(), cx);
+
+        cx.simulate_keystrokes("ctrl-b");
+        click_row(0, cx);
+        assert_eq!(editor_path(&workspace, cx), None);
+
+        cx.simulate_keystrokes("ctrl-b");
+        click_row(0, cx);
+        assert_eq!(editor_path(&workspace, cx), Some(dir.0.join("notes.txt")));
     }
 
     #[gpui::test]

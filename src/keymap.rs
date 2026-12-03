@@ -1,6 +1,7 @@
 use gpui::{KeyBinding, actions};
 
 pub const EDITOR_CONTEXT: &str = "Editor";
+pub const WORKSPACE_CONTEXT: &str = "Workspace";
 
 actions!(
     editor,
@@ -41,12 +42,15 @@ actions!(
     ]
 );
 
+actions!(workspace, [ToggleSidebar]);
+
 actions!(alphacode, [Quit]);
 
 pub fn key_bindings() -> Vec<KeyBinding> {
     let editor = Some(EDITOR_CONTEXT);
     vec![
         KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("ctrl-b", ToggleSidebar, Some(WORKSPACE_CONTEXT)),
         KeyBinding::new("left", MoveLeft, editor),
         KeyBinding::new("right", MoveRight, editor),
         KeyBinding::new("up", MoveUp, editor),
