@@ -2,6 +2,7 @@ mod buffer;
 mod cursor;
 mod editor;
 mod keymap;
+mod syntax;
 
 use gpui::{
     App, Application, Bounds, Focusable, WindowBounds, WindowOptions, prelude::*, px, size,
