@@ -1,6 +1,7 @@
 use gpui::{
-    Action, App, Context, Div, FocusHandle, Focusable, KeyDownEvent, Pixels, ScrollStrategy,
-    Stateful, UniformListScrollHandle, Window, div, font, prelude::*, px, rgb, uniform_list,
+    Action, App, Context, Div, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollStrategy, Stateful, UniformListScrollHandle,
+    Window, div, font, prelude::*, px, rgb, uniform_list,
 };
 
 use crate::buffer::{Buffer, EditKind, Position, TAB_WIDTH};
@@ -13,6 +14,7 @@ const LINE_HEIGHT: f32 = 20.;
 const CURSOR_WIDTH: f32 = 2.;
 const DIGIT_WIDTH: f32 = 9.;
 const GUTTER_PADDING: f32 = 24.;
+const TEXT_PADDING: f32 = 12.;
 
 const BACKGROUND: u32 = 0x1e1f22;
 const CURRENT_LINE_BACKGROUND: u32 = 0x26282c;
@@ -30,6 +32,7 @@ pub struct Editor {
     cursor: Cursor,
     focus_handle: FocusHandle,
     scroll_handle: UniformListScrollHandle,
+    dragging: bool,
 }
 
 impl Editor {
@@ -39,6 +42,7 @@ impl Editor {
             cursor: Cursor::default(),
             focus_handle: cx.focus_handle(),
             scroll_handle: UniformListScrollHandle::new(),
+            dragging: false,
         }
     }
 
@@ -58,6 +62,45 @@ impl Editor {
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
         self.cursor.select_all(&self.buffer);
         cx.notify();
+    }
+
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle);
+        let position = self.position_for_point(event.position, window);
+        if event.modifiers.shift {
+            self.cursor.select_to(position);
+        } else {
+            self.cursor.set_position(position);
+        }
+        self.dragging = true;
+        self.after_cursor_moved(cx);
+    }
+
+    fn mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dragging && event.pressed_button == Some(MouseButton::Left) {
+            self.cursor
+                .select_to(self.position_for_point(event.position, window));
+            self.after_cursor_moved(cx);
+        }
+    }
+
+    fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.dragging = false;
+    }
+
+    fn position_for_point(&self, point: Point<Pixels>, window: &Window) -> Position {
+        let list = &self.scroll_handle.0.borrow().base_handle;
+        let (bounds, offset) = (list.bounds(), list.offset());
+        let row = ((point.y - bounds.top() - offset.y) / px(LINE_HEIGHT)) as usize;
+        let row = row.min(self.buffer.line_count() - 1);
+        let text_left =
+            bounds.left() + offset.x + px(gutter_width(self.buffer.line_count()) + TEXT_PADDING);
+        let display_column = ((point.x - text_left) / monospace_char_width(window)).round();
+        Position::new(
+            row,
+            self.buffer
+                .column_for_display_column(row, display_column as usize),
+        )
     }
 
     fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
@@ -204,7 +247,7 @@ impl Editor {
             .h(px(LINE_HEIGHT))
             .when(is_cursor_row, |line| line.bg(rgb(CURRENT_LINE_BACKGROUND)))
             .child(line_number)
-            .child(div().pl_3().child(line_text))
+            .child(div().pl(px(TEXT_PADDING)).child(line_text))
     }
 
     fn render_status_bar(&self) -> Div {
@@ -254,6 +297,7 @@ impl Render for Editor {
             }),
         )
         .track_scroll(self.scroll_handle.clone())
+        .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
         .flex_1();
 
         div()
@@ -311,6 +355,8 @@ impl Render for Editor {
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .size_full()
             .flex()
             .flex_col()
