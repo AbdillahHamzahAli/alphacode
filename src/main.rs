@@ -4,8 +4,7 @@ mod editor;
 mod keymap;
 
 use gpui::{
-    App, Application, Bounds, Focusable, TitlebarOptions, WindowBounds, WindowOptions, prelude::*,
-    px, size,
+    App, Application, Bounds, Focusable, WindowBounds, WindowOptions, prelude::*, px, size,
 };
 
 use buffer::Buffer;
@@ -25,14 +24,9 @@ fn main() {
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.bind_keys(keymap::key_bindings());
 
-        let title = format!("{} — alphacode", buffer.display_name());
         let bounds = Bounds::centered(None, size(px(1000.), px(700.)), cx);
         let window_options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some(title.into()),
-                ..Default::default()
-            }),
             app_id: Some("alphacode".into()),
             ..Default::default()
         };

@@ -35,6 +35,9 @@ actions!(
         Paste,
         Undo,
         Redo,
+        Save,
+        SaveAs,
+        Open,
     ]
 );
 
@@ -75,5 +78,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-z", Undo, editor),
         KeyBinding::new("ctrl-shift-z", Redo, editor),
         KeyBinding::new("ctrl-y", Redo, editor),
+        KeyBinding::new("ctrl-s", Save, editor),
+        KeyBinding::new("ctrl-shift-s", SaveAs, editor),
+        KeyBinding::new("ctrl-o", Open, editor),
     ]
 }

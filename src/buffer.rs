@@ -43,6 +43,7 @@ struct Transaction {
 pub struct Buffer {
     path: Option<PathBuf>,
     lines: Vec<String>,
+    line_ending: &'static str,
     undo_stack: Vec<Transaction>,
     redo_stack: Vec<Transaction>,
     next_id: u64,
@@ -66,11 +67,37 @@ impl Buffer {
         Self {
             path: None,
             lines: split_lines(text).map(str::to_string).collect(),
+            line_ending: if text.contains("\r\n") { "\r\n" } else { "\n" },
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             next_id: 1,
             saved_id: 0,
         }
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn save(&mut self) -> io::Result<()> {
+        let path = self
+            .path
+            .clone()
+            .ok_or_else(|| io::Error::other("buffer has no path"))?;
+        self.save_as(path)
+    }
+
+    pub fn save_as(&mut self, path: PathBuf) -> io::Result<()> {
+        fs::write(&path, self.lines.join(self.line_ending))?;
+        self.path = Some(path);
+        self.saved_id = self.state_id();
+        Ok(())
+    }
+
+    fn state_id(&self) -> u64 {
+        self.undo_stack
+            .last()
+            .map_or(0, |transaction| transaction.id)
     }
 
     pub fn line_count(&self) -> usize {
@@ -86,10 +113,7 @@ impl Buffer {
     }
 
     pub fn is_modified(&self) -> bool {
-        self.undo_stack
-            .last()
-            .map_or(0, |transaction| transaction.id)
-            != self.saved_id
+        self.state_id() != self.saved_id
     }
 
     pub fn display_name(&self) -> String {
@@ -529,6 +553,58 @@ mod tests {
         assert!(!buffer.is_modified());
         buffer.redo();
         assert!(buffer.is_modified());
+    }
+
+    fn temp_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("alphacode-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn saving_and_undoing_back_to_the_saved_state_clear_the_modified_flag() {
+        let path = temp_path("modified.txt");
+        let mut buffer = Buffer::from_text("");
+        let cursor = type_text(&mut buffer, Position::default(), "a");
+        buffer.save_as(path.clone()).unwrap();
+        assert!(!buffer.is_modified());
+
+        type_text(&mut buffer, cursor, "b");
+        assert!(buffer.is_modified());
+        buffer.undo();
+        assert_eq!(text_of(&buffer), "a");
+        assert!(!buffer.is_modified());
+
+        buffer.undo();
+        assert!(buffer.is_modified());
+        buffer.redo();
+        assert!(!buffer.is_modified());
+        buffer.redo();
+        assert!(buffer.is_modified());
+
+        buffer.save().unwrap();
+        assert!(!buffer.is_modified());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "ab");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn save_preserves_windows_line_endings() {
+        let path = temp_path("crlf.txt");
+        fs::write(&path, "one\r\ntwo\r\n").unwrap();
+        let mut buffer = Buffer::open(&path).unwrap();
+        insert(&mut buffer, Position::new(1, 3), "\nthree", EditKind::Other);
+        buffer.save().unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "one\r\ntwo\r\nthree\r\n"
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn save_without_a_path_is_an_error() {
+        let mut buffer = Buffer::from_text("a");
+        assert!(buffer.save().is_err());
+        assert_eq!(buffer.path(), None);
     }
 
     #[test]

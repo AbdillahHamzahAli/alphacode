@@ -1,7 +1,11 @@
+use std::fmt::Display;
+use std::path::Path;
+
 use gpui::{
     Action, App, ClipboardItem, Context, Div, FocusHandle, Focusable, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollStrategy, Stateful,
-    UniformListScrollHandle, Window, div, font, prelude::*, px, rgb, uniform_list,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, PromptLevel,
+    ScrollStrategy, Stateful, UniformListScrollHandle, Window, div, font, prelude::*, px, rgb,
+    uniform_list,
 };
 
 use crate::buffer::{Buffer, EditKind, Position, TAB_WIDTH};
@@ -33,6 +37,7 @@ pub struct Editor {
     focus_handle: FocusHandle,
     scroll_handle: UniformListScrollHandle,
     dragging: bool,
+    status_message: Option<String>,
 }
 
 impl Editor {
@@ -43,6 +48,7 @@ impl Editor {
             focus_handle: cx.focus_handle(),
             scroll_handle: UniformListScrollHandle::new(),
             dragging: false,
+            status_message: None,
         }
     }
 
@@ -169,6 +175,93 @@ impl Editor {
         }
     }
 
+    fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
+        if self.buffer.path().is_none() {
+            return self.save_as(&SaveAs, window, cx);
+        }
+        let result = self.buffer.save();
+        self.show_result("save", result, cx);
+    }
+
+    fn save_as(&mut self, _: &SaveAs, window: &mut Window, cx: &mut Context<Self>) {
+        let directory = match self.buffer.path().and_then(Path::parent) {
+            Some(directory) => directory.to_path_buf(),
+            None => std::env::current_dir().unwrap_or_default(),
+        };
+        let chosen_path = cx.prompt_for_new_path(&directory, Some(&self.buffer.display_name()));
+        cx.spawn_in(window, async move |editor, cx| {
+            let path = match chosen_path.await {
+                Ok(Ok(Some(path))) => Ok(path),
+                Ok(Err(error)) => Err(std::io::Error::other(error)),
+                Ok(Ok(None)) | Err(_) => return,
+            };
+            editor
+                .update(cx, |editor, cx| {
+                    let result = path.and_then(|path| editor.buffer.save_as(path));
+                    editor.show_result("save", result, cx);
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    fn open(&mut self, _: &Open, window: &mut Window, cx: &mut Context<Self>) {
+        let modified = self.buffer.is_modified();
+        cx.spawn_in(window, async move |editor, cx| {
+            if modified {
+                let answer = cx.prompt(
+                    PromptLevel::Warning,
+                    "Discard unsaved changes?",
+                    None,
+                    &["Discard", "Cancel"],
+                );
+                if !matches!(answer.await, Ok(0)) {
+                    return;
+                }
+            }
+            let options = PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: None,
+            };
+            let Ok(chosen_paths) = cx.update(|_, cx| cx.prompt_for_paths(options)) else {
+                return;
+            };
+            let opened = match chosen_paths.await {
+                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                    Some(path) => Buffer::open(path),
+                    None => return,
+                },
+                Ok(Err(error)) => Err(std::io::Error::other(error)),
+                Ok(Ok(None)) | Err(_) => return,
+            };
+            editor
+                .update(cx, |editor, cx| match opened {
+                    Ok(buffer) => {
+                        editor.buffer = buffer;
+                        editor.cursor = Cursor::default();
+                        editor.after_cursor_moved(cx);
+                    }
+                    Err(error) => editor.show_result("open", Err(error), cx),
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    fn show_result(
+        &mut self,
+        action: &str,
+        result: Result<(), impl Display>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = result {
+            self.status_message = Some(format!("Could not {action}: {error}"));
+        }
+        cx.notify();
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         if keystroke.modifiers.control || keystroke.modifiers.platform {
@@ -192,6 +285,7 @@ impl Editor {
     }
 
     fn after_cursor_moved(&mut self, cx: &mut Context<Self>) {
+        self.status_message = None;
         self.scroll_handle
             .scroll_to_item(self.cursor.head().row, ScrollStrategy::Top);
         cx.notify();
@@ -293,6 +387,7 @@ impl Editor {
             .text_color(rgb(STATUS_BAR_TEXT))
             .text_size(px(12.))
             .child(format!("{}{modified_marker}", self.buffer.display_name()))
+            .children(self.status_message.clone())
             .child(line_and_column)
     }
 }
@@ -307,6 +402,15 @@ impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let char_width = monospace_char_width(window);
         let show_cursor = self.focus_handle.is_focused(window);
+        let modified_marker = if self.buffer.is_modified() {
+            "• "
+        } else {
+            ""
+        };
+        window.set_window_title(&format!(
+            "{modified_marker}{} — alphacode",
+            self.buffer.display_name()
+        ));
 
         let lines = uniform_list(
             "editor-lines",
@@ -375,6 +479,9 @@ impl Render for Editor {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::save))
+            .on_action(cx.listener(Self::save_as))
+            .on_action(cx.listener(Self::open))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_key_down(cx.listener(Self::on_key_down))
