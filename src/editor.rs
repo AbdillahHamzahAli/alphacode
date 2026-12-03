@@ -524,7 +524,99 @@ fn digit_count(number: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::digit_count;
+    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, point};
+
+    use super::*;
+
+    fn open_editor(
+        buffer: Buffer,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Editor>, &mut VisualTestContext) {
+        cx.update(|cx| cx.bind_keys(key_bindings()));
+        let (editor, cx) = cx.add_window_view(|_, cx| Editor::new(buffer, cx));
+        cx.update(|window, cx| window.focus(&editor.focus_handle(cx)));
+        cx.run_until_parked();
+        (editor, cx)
+    }
+
+    fn text(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> String {
+        editor.read_with(cx, |editor, _| {
+            let buffer = &editor.buffer;
+            buffer.text_in(Position::default()..buffer.last_position())
+        })
+    }
+
+    fn modified(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> bool {
+        editor.read_with(cx, |editor, _| editor.buffer.is_modified())
+    }
+
+    fn clipboard(cx: &mut VisualTestContext) -> Option<String> {
+        cx.read_from_clipboard().and_then(|item| item.text())
+    }
+
+    #[gpui::test]
+    fn keyboard_selection_clipboard_and_undo(cx: &mut TestAppContext) {
+        let (editor, cx) = open_editor(Buffer::empty(), cx);
+
+        cx.simulate_keystrokes("h e l l o shift-left shift-left ctrl-x");
+        assert_eq!(text(&editor, cx), "hel");
+        assert_eq!(clipboard(cx).as_deref(), Some("lo"));
+
+        cx.simulate_keystrokes("home ctrl-v");
+        assert_eq!(text(&editor, cx), "lohel");
+
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(text(&editor, cx), "hel");
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(text(&editor, cx), "hello");
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(text(&editor, cx), "");
+        assert!(!modified(&editor, cx));
+
+        cx.simulate_keystrokes("ctrl-shift-z");
+        assert_eq!(text(&editor, cx), "hello");
+        assert!(modified(&editor, cx));
+    }
+
+    #[gpui::test]
+    fn select_all_then_type_replaces_everything(cx: &mut TestAppContext) {
+        let (editor, cx) = open_editor(Buffer::from_text("one\ntwo"), cx);
+        cx.simulate_keystrokes("ctrl-a x");
+        assert_eq!(text(&editor, cx), "x");
+    }
+
+    #[gpui::test]
+    fn mouse_drag_selects_text(cx: &mut TestAppContext) {
+        let (_editor, cx) = open_editor(Buffer::from_text("alpha\nbravo\ncharlie"), cx);
+        let char_width = cx.update(|window, _| monospace_char_width(window));
+        let text_left = px(gutter_width(3) + TEXT_PADDING);
+        let at = |row: f32, column: f32| {
+            point(
+                text_left + char_width * column,
+                px(LINE_HEIGHT * row + LINE_HEIGHT / 2.),
+            )
+        };
+
+        cx.simulate_mouse_down(at(0., 2.), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(at(1., 1.), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(at(2., 3.), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(at(2., 3.), MouseButton::Left, Modifiers::none());
+        cx.simulate_keystrokes("ctrl-c");
+        assert_eq!(clipboard(cx).as_deref(), Some("pha\nbravo\ncha"));
+    }
+
+    #[gpui::test]
+    fn ctrl_s_writes_the_file_and_clears_the_dirty_flag(cx: &mut TestAppContext) {
+        let path =
+            std::env::temp_dir().join(format!("alphacode-view-save-{}.txt", std::process::id()));
+        std::fs::write(&path, "abc").unwrap();
+        let (editor, cx) = open_editor(Buffer::open(&path).unwrap(), cx);
+
+        cx.simulate_keystrokes("end ! ctrl-s");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "abc!");
+        assert!(!modified(&editor, cx));
+        std::fs::remove_file(&path).ok();
+    }
 
     #[test]
     fn counts_digits() {
