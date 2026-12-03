@@ -1,7 +1,7 @@
 use gpui::{
-    Action, App, Context, Div, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollStrategy, Stateful, UniformListScrollHandle,
-    Window, div, font, prelude::*, px, rgb, uniform_list,
+    Action, App, ClipboardItem, Context, Div, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollStrategy, Stateful,
+    UniformListScrollHandle, Window, div, font, prelude::*, px, rgb, uniform_list,
 };
 
 use crate::buffer::{Buffer, EditKind, Position, TAB_WIDTH};
@@ -133,6 +133,26 @@ impl Editor {
 
     fn tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
         self.replace_selection(&" ".repeat(TAB_WIDTH), EditKind::Other, cx);
+    }
+
+    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        let selection = self.cursor.selection();
+        if !selection.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(self.buffer.text_in(selection)));
+        }
+    }
+
+    fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.cursor.selection().is_empty() {
+            self.copy(&Copy, window, cx);
+            self.replace_selection("", EditKind::Other, cx);
+        }
+    }
+
+    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.replace_selection(&text, EditKind::Other, cx);
+        }
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
@@ -352,6 +372,9 @@ impl Render for Editor {
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::tab))
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::cut))
+            .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_key_down(cx.listener(Self::on_key_down))
