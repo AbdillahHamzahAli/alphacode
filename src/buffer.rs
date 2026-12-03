@@ -95,6 +95,9 @@ impl Buffer {
 
     pub fn save_as(&mut self, path: PathBuf) -> io::Result<()> {
         fs::write(&path, self.lines.join(self.line_ending))?;
+        if self.path.as_ref() != Some(&path) {
+            self.syntax = Syntax::for_path(&path, &self.lines);
+        }
         self.path = Some(path);
         self.saved_id = self.state_id();
         Ok(())
@@ -708,6 +711,23 @@ mod tests {
         assert_eq!(untitled.highlights(0..2), vec![vec![], vec![]]);
         let notes = open_with_text("notes.txt", "fn main() {}\n");
         assert_eq!(notes.highlights(0..2), vec![vec![], vec![]]);
+    }
+
+    #[test]
+    fn save_as_picks_the_language_of_the_new_path() {
+        let (rust_path, text_path) = (temp_path("save-as.rs"), temp_path("save-as.txt"));
+        let mut buffer = Buffer::from_text("fn main() {}");
+
+        buffer.save_as(rust_path.clone()).unwrap();
+        assert_eq!(highlight_at(&buffer, 0, "fn"), Some(Highlight::Keyword));
+        insert(&mut buffer, Position::new(0, 0), "// ", EditKind::Other);
+        buffer.save().unwrap();
+        assert_eq!(highlight_at(&buffer, 0, "fn"), Some(Highlight::Comment));
+
+        buffer.save_as(text_path.clone()).unwrap();
+        assert_eq!(buffer.highlights(0..1), vec![vec![]]);
+        fs::remove_file(rust_path).unwrap();
+        fs::remove_file(text_path).unwrap();
     }
 
     #[test]
