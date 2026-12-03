@@ -266,6 +266,10 @@ impl Editor {
         .detach();
     }
 
+    pub fn path(&self) -> Option<&Path> {
+        self.buffer.path()
+    }
+
     fn show_result(
         &mut self,
         action: &str,
