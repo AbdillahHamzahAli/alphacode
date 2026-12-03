@@ -65,11 +65,33 @@ struct HighlightQuery {
     capture_highlights: Vec<Option<Highlight>>,
 }
 
-static LANGUAGES: [LanguageConfig; 1] = [LanguageConfig::new(
-    &["rs"],
-    tree_sitter_rust::LANGUAGE,
-    tree_sitter_rust::HIGHLIGHTS_QUERY,
-)];
+static LANGUAGES: [LanguageConfig; 5] = [
+    LanguageConfig::new(
+        &["rs"],
+        tree_sitter_rust::LANGUAGE,
+        tree_sitter_rust::HIGHLIGHTS_QUERY,
+    ),
+    LanguageConfig::new(
+        &["py", "pyi"],
+        tree_sitter_python::LANGUAGE,
+        tree_sitter_python::HIGHLIGHTS_QUERY,
+    ),
+    LanguageConfig::new(
+        &["js", "mjs", "cjs"],
+        tree_sitter_javascript::LANGUAGE,
+        tree_sitter_javascript::HIGHLIGHT_QUERY,
+    ),
+    LanguageConfig::new(
+        &["json"],
+        tree_sitter_json::LANGUAGE,
+        tree_sitter_json::HIGHLIGHTS_QUERY,
+    ),
+    LanguageConfig::new(
+        &["toml"],
+        tree_sitter_toml_ng::LANGUAGE,
+        tree_sitter_toml_ng::HIGHLIGHTS_QUERY,
+    ),
+];
 
 impl LanguageConfig {
     const fn new(
@@ -327,6 +349,35 @@ mod tests {
     }
 
     #[test]
+    fn a_later_specific_pattern_beats_an_earlier_generic_one() {
+        let line = "def greet(): pass";
+        let rows = highlights_of("greet.py", line);
+        assert_eq!(
+            highlight_at(&rows[0], line, "greet"),
+            Some(Highlight::Function)
+        );
+    }
+
+    #[test]
+    fn toml_table_names_are_types_and_keys_are_properties() {
+        let text = "[package]\nname = \"x\"";
+        let lines = lines_of(text);
+        let rows = highlights_of("Cargo.toml", text);
+        assert_eq!(
+            highlight_at(&rows[0], &lines[0], "package"),
+            Some(Highlight::Type)
+        );
+        assert_eq!(
+            highlight_at(&rows[1], &lines[1], "name"),
+            Some(Highlight::Property)
+        );
+        assert_eq!(
+            highlight_at(&rows[1], &lines[1], "\"x\""),
+            Some(Highlight::String)
+        );
+    }
+
+    #[test]
     fn a_block_comment_highlights_every_row_it_covers() {
         let rows = highlights_of("a.rs", "/* one\ntwo\nthree */\nfn f() {}");
         assert_eq!(rows[0], [(0..6, Highlight::Comment)]);
@@ -385,7 +436,13 @@ mod tests {
 
     #[test]
     fn every_language_parses_a_sample_without_errors() {
-        let samples = [("rs", "fn main() { let x: u8 = 1; }")];
+        let samples = [
+            ("rs", "fn main() { let x: u8 = 1; }"),
+            ("py", "def f(x):\n    return x + 1\n"),
+            ("js", "const f = (x) => x + 1;"),
+            ("json", "{\"a\": [1, true, null]}"),
+            ("toml", "[package]\nname = \"x\"\n"),
+        ];
         for config in &LANGUAGES {
             let extension = config.extensions[0];
             let (_, sample) = samples
