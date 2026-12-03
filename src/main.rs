@@ -1,48 +1,47 @@
 mod buffer;
+mod cursor;
 mod editor;
+mod keymap;
 
 use gpui::{
-    App, Application, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, actions,
-    prelude::*, px, size,
+    App, Application, Bounds, Focusable, TitlebarOptions, WindowBounds, WindowOptions, prelude::*,
+    px, size,
 };
 
 use buffer::Buffer;
 use editor::Editor;
-
-actions!(alphacode, [Quit]);
+use keymap::Quit;
 
 fn main() {
-    // Usage: `alphacode [path/to/file]`
     let buffer = match std::env::args().nth(1) {
-        Some(path) => match Buffer::open(&path) {
-            Ok(buffer) => buffer,
-            Err(err) => {
-                eprintln!("alphacode: failed to open {path}: {err}");
-                std::process::exit(1);
-            }
-        },
+        Some(path) => Buffer::open(&path).unwrap_or_else(|err| {
+            eprintln!("alphacode: failed to open {path}: {err}");
+            std::process::exit(1);
+        }),
         None => Buffer::empty(),
     };
 
     Application::new().run(move |cx: &mut App| {
         cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.bind_keys([KeyBinding::new("ctrl-q", Quit, None)]);
+        cx.bind_keys(keymap::key_bindings());
 
-        let editor = Editor::new(buffer);
+        let title = format!("{} — alphacode", buffer.display_name());
         let bounds = Bounds::centered(None, size(px(1000.), px(700.)), cx);
-
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(editor.title().into()),
-                    ..Default::default()
-                }),
-                app_id: Some("alphacode".into()),
+        let window_options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some(title.into()),
                 ..Default::default()
-            },
-            |_window, cx| cx.new(|_| editor),
-        )
+            }),
+            app_id: Some("alphacode".into()),
+            ..Default::default()
+        };
+
+        cx.open_window(window_options, |window, cx| {
+            let editor = cx.new(|cx| Editor::new(buffer, cx));
+            window.focus(&editor.focus_handle(cx));
+            editor
+        })
         .expect("failed to open window");
 
         cx.activate(true);
