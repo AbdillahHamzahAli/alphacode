@@ -1,10 +1,10 @@
 use gpui::{
-    App, Context, Div, FocusHandle, Focusable, KeyDownEvent, Pixels, ScrollStrategy, Stateful,
-    UniformListScrollHandle, Window, div, font, prelude::*, px, rgb, uniform_list,
+    Action, App, Context, Div, FocusHandle, Focusable, KeyDownEvent, Pixels, ScrollStrategy,
+    Stateful, UniformListScrollHandle, Window, div, font, prelude::*, px, rgb, uniform_list,
 };
 
-use crate::buffer::{Buffer, EditKind, TAB_WIDTH};
-use crate::cursor::Cursor;
+use crate::buffer::{Buffer, EditKind, Position, TAB_WIDTH};
+use crate::cursor::{Cursor, Motion};
 use crate::keymap::*;
 
 const FONT: &str = "Fira Code";
@@ -21,6 +21,7 @@ const GUTTER_TEXT: u32 = 0x5c6370;
 const GUTTER_CURRENT_TEXT: u32 = 0xc8ccd4;
 const TEXT: u32 = 0xd4d4d4;
 const CURSOR: u32 = 0x528bff;
+const SELECTION_BACKGROUND: u32 = 0x264f78;
 const STATUS_BAR_BACKGROUND: u32 = 0x2b2d31;
 const STATUS_BAR_TEXT: u32 = 0x9da0a6;
 
@@ -41,79 +42,54 @@ impl Editor {
         }
     }
 
-    fn move_left(&mut self, _: &MoveLeft, _: &mut Window, cx: &mut Context<Self>) {
-        self.cursor.move_left(&self.buffer);
-        self.after_cursor_moved(cx);
-    }
-
-    fn move_right(&mut self, _: &MoveRight, _: &mut Window, cx: &mut Context<Self>) {
-        self.cursor.move_right(&self.buffer);
-        self.after_cursor_moved(cx);
-    }
-
-    fn move_up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
-        self.cursor.move_up(&self.buffer, 1);
-        self.after_cursor_moved(cx);
-    }
-
-    fn move_down(&mut self, _: &MoveDown, _: &mut Window, cx: &mut Context<Self>) {
-        self.cursor.move_down(&self.buffer, 1);
-        self.after_cursor_moved(cx);
-    }
-
-    fn page_up(&mut self, _: &PageUp, window: &mut Window, cx: &mut Context<Self>) {
-        self.cursor.move_up(&self.buffer, rows_per_page(window));
-        self.after_cursor_moved(cx);
-    }
-
-    fn page_down(&mut self, _: &PageDown, window: &mut Window, cx: &mut Context<Self>) {
-        self.cursor.move_down(&self.buffer, rows_per_page(window));
-        self.after_cursor_moved(cx);
-    }
-
-    fn move_to_line_start(&mut self, _: &MoveToLineStart, _: &mut Window, cx: &mut Context<Self>) {
-        self.cursor.move_to_line_start();
-        self.after_cursor_moved(cx);
-    }
-
-    fn move_to_line_end(&mut self, _: &MoveToLineEnd, _: &mut Window, cx: &mut Context<Self>) {
-        self.cursor.move_to_line_end(&self.buffer);
-        self.after_cursor_moved(cx);
-    }
-
-    fn move_to_buffer_start(
-        &mut self,
-        _: &MoveToBufferStart,
-        _: &mut Window,
+    fn motion<A: Action>(
         cx: &mut Context<Self>,
-    ) {
-        self.cursor.move_to_buffer_start();
-        self.after_cursor_moved(cx);
+        extend: bool,
+        motion: fn(&Window) -> Motion,
+    ) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+        cx.listener(move |editor: &mut Self, _: &A, window, cx| {
+            editor
+                .cursor
+                .move_by(&editor.buffer, motion(window), extend);
+            editor.after_cursor_moved(cx);
+        })
     }
 
-    fn move_to_buffer_end(&mut self, _: &MoveToBufferEnd, _: &mut Window, cx: &mut Context<Self>) {
-        self.cursor.move_to_buffer_end(&self.buffer);
-        self.after_cursor_moved(cx);
+    fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        self.cursor.select_all(&self.buffer);
+        cx.notify();
     }
 
     fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
-        let end = self.cursor.position();
-        let start = self.buffer.previous_position(end);
-        self.edit(start..end, "", EditKind::DeleteBackward, cx);
+        self.delete_selection_or(Buffer::previous_position, EditKind::DeleteBackward, cx);
     }
 
     fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
-        let start = self.cursor.position();
-        let end = self.buffer.next_position(start);
-        self.edit(start..end, "", EditKind::DeleteForward, cx);
+        self.delete_selection_or(Buffer::next_position, EditKind::DeleteForward, cx);
+    }
+
+    fn delete_selection_or(
+        &mut self,
+        step: fn(&Buffer, Position) -> Position,
+        kind: EditKind,
+        cx: &mut Context<Self>,
+    ) {
+        let kind = if self.cursor.selection().is_empty() {
+            self.cursor
+                .select_to(step(&self.buffer, self.cursor.head()));
+            kind
+        } else {
+            EditKind::Other
+        };
+        self.replace_selection("", kind, cx);
     }
 
     fn newline(&mut self, _: &Newline, _: &mut Window, cx: &mut Context<Self>) {
-        self.insert("\n", EditKind::Other, cx);
+        self.replace_selection("\n", EditKind::Other, cx);
     }
 
     fn tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
-        self.insert(&" ".repeat(TAB_WIDTH), EditKind::Other, cx);
+        self.replace_selection(&" ".repeat(TAB_WIDTH), EditKind::Other, cx);
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
@@ -142,30 +118,19 @@ impl Editor {
             return;
         }
 
-        self.insert(typed_text, EditKind::Typing, cx);
+        self.replace_selection(typed_text, EditKind::Typing, cx);
         cx.stop_propagation();
     }
 
-    fn insert(&mut self, text: &str, kind: EditKind, cx: &mut Context<Self>) {
-        let position = self.cursor.position();
-        self.edit(position..position, text, kind, cx);
-    }
-
-    fn edit(
-        &mut self,
-        range: std::ops::Range<crate::buffer::Position>,
-        text: &str,
-        kind: EditKind,
-        cx: &mut Context<Self>,
-    ) {
-        let new_position = self.buffer.edit(range, text, kind);
-        self.cursor.set_position(new_position);
+    fn replace_selection(&mut self, text: &str, kind: EditKind, cx: &mut Context<Self>) {
+        let head = self.buffer.edit(self.cursor.selection(), text, kind);
+        self.cursor.set_position(head);
         self.after_cursor_moved(cx);
     }
 
     fn after_cursor_moved(&mut self, cx: &mut Context<Self>) {
         self.scroll_handle
-            .scroll_to_item(self.cursor.position().row, ScrollStrategy::Top);
+            .scroll_to_item(self.cursor.head().row, ScrollStrategy::Top);
         cx.notify();
     }
 
@@ -175,8 +140,8 @@ impl Editor {
             .line(row)
             .unwrap_or_default()
             .replace('\t', &" ".repeat(TAB_WIDTH));
-        let is_cursor_row = row == self.cursor.position().row;
-        let cursor_x = char_width * self.buffer.display_column(self.cursor.position()) as f32;
+        let is_cursor_row = row == self.cursor.head().row;
+        let cursor_x = char_width * self.buffer.display_column(self.cursor.head()) as f32;
 
         let line_number = div()
             .w(px(gutter_width(self.buffer.line_count())))
@@ -192,6 +157,31 @@ impl Editor {
             }))
             .child((row + 1).to_string());
 
+        let selection = self.cursor.selection();
+        let selection_background = (!selection.is_empty()
+            && (selection.start.row..=selection.end.row).contains(&row))
+        .then(|| {
+            let start = if row == selection.start.row {
+                self.buffer.display_column(selection.start)
+            } else {
+                0
+            };
+            let end = if row == selection.end.row {
+                self.buffer.display_column(selection.end)
+            } else {
+                self.buffer
+                    .display_column(Position::new(row, self.buffer.line_len(row)))
+                    + 1
+            };
+            div()
+                .absolute()
+                .top_0()
+                .left(char_width * start as f32)
+                .w(char_width * (end - start) as f32)
+                .h(px(LINE_HEIGHT))
+                .bg(rgb(SELECTION_BACKGROUND))
+        });
+
         let cursor = div()
             .absolute()
             .top_0()
@@ -204,6 +194,7 @@ impl Editor {
             .relative()
             .h(px(LINE_HEIGHT))
             .whitespace_nowrap()
+            .children(selection_background)
             .child(text)
             .when(is_cursor_row && show_cursor, |line| line.child(cursor));
 
@@ -222,7 +213,7 @@ impl Editor {
         } else {
             ""
         };
-        let position = self.cursor.position();
+        let position = self.cursor.head();
         let line_and_column = format!(
             "Ln {}, Col {}    {} lines",
             position.row + 1,
@@ -268,16 +259,51 @@ impl Render for Editor {
         div()
             .key_context(EDITOR_CONTEXT)
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::move_left))
-            .on_action(cx.listener(Self::move_right))
-            .on_action(cx.listener(Self::move_up))
-            .on_action(cx.listener(Self::move_down))
-            .on_action(cx.listener(Self::page_up))
-            .on_action(cx.listener(Self::page_down))
-            .on_action(cx.listener(Self::move_to_line_start))
-            .on_action(cx.listener(Self::move_to_line_end))
-            .on_action(cx.listener(Self::move_to_buffer_start))
-            .on_action(cx.listener(Self::move_to_buffer_end))
+            .on_action(Self::motion::<MoveLeft>(cx, false, |_| Motion::Left))
+            .on_action(Self::motion::<MoveRight>(cx, false, |_| Motion::Right))
+            .on_action(Self::motion::<MoveUp>(cx, false, |_| Motion::Up(1)))
+            .on_action(Self::motion::<MoveDown>(cx, false, |_| Motion::Down(1)))
+            .on_action(Self::motion::<PageUp>(cx, false, |w| {
+                Motion::Up(rows_per_page(w))
+            }))
+            .on_action(Self::motion::<PageDown>(cx, false, |w| {
+                Motion::Down(rows_per_page(w))
+            }))
+            .on_action(Self::motion::<MoveToLineStart>(cx, false, |_| {
+                Motion::LineStart
+            }))
+            .on_action(Self::motion::<MoveToLineEnd>(cx, false, |_| {
+                Motion::LineEnd
+            }))
+            .on_action(Self::motion::<MoveToBufferStart>(cx, false, |_| {
+                Motion::BufferStart
+            }))
+            .on_action(Self::motion::<MoveToBufferEnd>(cx, false, |_| {
+                Motion::BufferEnd
+            }))
+            .on_action(Self::motion::<SelectLeft>(cx, true, |_| Motion::Left))
+            .on_action(Self::motion::<SelectRight>(cx, true, |_| Motion::Right))
+            .on_action(Self::motion::<SelectUp>(cx, true, |_| Motion::Up(1)))
+            .on_action(Self::motion::<SelectDown>(cx, true, |_| Motion::Down(1)))
+            .on_action(Self::motion::<SelectPageUp>(cx, true, |w| {
+                Motion::Up(rows_per_page(w))
+            }))
+            .on_action(Self::motion::<SelectPageDown>(cx, true, |w| {
+                Motion::Down(rows_per_page(w))
+            }))
+            .on_action(Self::motion::<SelectToLineStart>(cx, true, |_| {
+                Motion::LineStart
+            }))
+            .on_action(Self::motion::<SelectToLineEnd>(cx, true, |_| {
+                Motion::LineEnd
+            }))
+            .on_action(Self::motion::<SelectToBufferStart>(cx, true, |_| {
+                Motion::BufferStart
+            }))
+            .on_action(Self::motion::<SelectToBufferEnd>(cx, true, |_| {
+                Motion::BufferEnd
+            }))
+            .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::newline))
