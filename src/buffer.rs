@@ -1,12 +1,13 @@
 use std::fs;
 use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use unicode_segmentation::UnicodeSegmentation;
 
 pub const TAB_WIDTH: usize = 4;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Position {
     pub row: usize,
     pub column: usize,
@@ -18,10 +19,34 @@ impl Position {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditKind {
+    Typing,
+    DeleteBackward,
+    DeleteForward,
+    Other,
+}
+
+struct Edit {
+    start: Position,
+    old_text: String,
+    new_text: String,
+}
+
+struct Transaction {
+    id: u64,
+    kind: EditKind,
+    edits: Vec<Edit>,
+    cursor_after: Position,
+}
+
 pub struct Buffer {
     path: Option<PathBuf>,
     lines: Vec<String>,
-    modified: bool,
+    undo_stack: Vec<Transaction>,
+    redo_stack: Vec<Transaction>,
+    next_id: u64,
+    saved_id: u64,
 }
 
 impl Buffer {
@@ -41,7 +66,10 @@ impl Buffer {
         Self {
             path: None,
             lines: split_lines(text).map(str::to_string).collect(),
-            modified: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            next_id: 1,
+            saved_id: 0,
         }
     }
 
@@ -58,7 +86,10 @@ impl Buffer {
     }
 
     pub fn is_modified(&self) -> bool {
-        self.modified
+        self.undo_stack
+            .last()
+            .map_or(0, |transaction| transaction.id)
+            != self.saved_id
     }
 
     pub fn display_name(&self) -> String {
@@ -80,41 +111,80 @@ impl Buffer {
         Position::new(row, column)
     }
 
-    pub fn insert(&mut self, at: Position, text: &str) -> Position {
-        let at = self.clamp(at);
-        if text.is_empty() {
-            return at;
-        }
-        let text_after_cursor = self.lines[at.row].split_off(at.column);
-
-        let mut new_lines = split_lines(text);
-        let first_line = new_lines.next().unwrap_or_default();
-        self.lines[at.row].push_str(first_line);
-
-        let mut row = at.row;
-        for line in new_lines {
-            row += 1;
-            self.lines.insert(row, line.to_string());
+    pub fn edit(&mut self, range: Range<Position>, text: &str, kind: EditKind) -> Position {
+        let (start, end) = (self.clamp(range.start), self.clamp(range.end));
+        let (start, end) = (start.min(end), start.max(end));
+        if start == end && text.is_empty() {
+            return start;
         }
 
-        let column = self.lines[row].len();
-        self.lines[row].push_str(&text_after_cursor);
-        self.modified = true;
-        Position::new(row, column)
+        let edit = Edit {
+            start,
+            old_text: self.text_in(start..end),
+            new_text: split_lines(text).collect::<Vec<_>>().join("\n"),
+        };
+        let cursor_after = self.replace(start..end, &edit.new_text);
+        self.redo_stack.clear();
+
+        match self.undo_stack.last_mut() {
+            Some(top)
+                if kind != EditKind::Other
+                    && top.kind == kind
+                    && top.id != self.saved_id
+                    && (start == top.cursor_after || end == top.cursor_after) =>
+            {
+                top.edits.push(edit);
+                top.cursor_after = cursor_after;
+            }
+            _ => {
+                self.undo_stack.push(Transaction {
+                    id: self.next_id,
+                    kind,
+                    edits: vec![edit],
+                    cursor_after,
+                });
+                self.next_id += 1;
+            }
+        }
+        cursor_after
     }
 
-    pub fn delete_backward(&mut self, at: Position) -> Position {
-        let end = self.clamp(at);
-        let start = self.previous_position(end);
-        self.delete_between(start, end);
-        start
+    pub fn undo(&mut self) -> Option<Position> {
+        let transaction = self.undo_stack.pop()?;
+        let mut cursor = None;
+        for edit in transaction.edits.iter().rev() {
+            let end = end_after(edit.start, &edit.new_text);
+            cursor = Some(self.replace(edit.start..end, &edit.old_text));
+        }
+        self.redo_stack.push(transaction);
+        cursor
     }
 
-    pub fn delete_forward(&mut self, at: Position) -> Position {
-        let start = self.clamp(at);
-        let end = self.next_position(start);
-        self.delete_between(start, end);
-        start
+    pub fn redo(&mut self) -> Option<Position> {
+        let transaction = self.redo_stack.pop()?;
+        let mut cursor = None;
+        for edit in &transaction.edits {
+            let end = end_after(edit.start, &edit.old_text);
+            cursor = Some(self.replace(edit.start..end, &edit.new_text));
+        }
+        self.undo_stack.push(transaction);
+        cursor
+    }
+
+    pub fn text_in(&self, range: Range<Position>) -> String {
+        let (start, end) = (self.clamp(range.start), self.clamp(range.end));
+        let (start, end) = (start.min(end), start.max(end));
+        if start.row == end.row {
+            return self.lines[start.row][start.column..end.column].to_string();
+        }
+        let mut text = self.lines[start.row][start.column..].to_string();
+        for line in &self.lines[start.row + 1..end.row] {
+            text.push('\n');
+            text.push_str(line);
+        }
+        text.push('\n');
+        text.push_str(&self.lines[end.row][..end.column]);
+        text
     }
 
     pub fn previous_position(&self, at: Position) -> Position {
@@ -164,20 +234,28 @@ impl Buffer {
         line.len()
     }
 
-    fn delete_between(&mut self, start: Position, end: Position) {
-        if start == end {
-            return;
-        }
+    fn replace(&mut self, range: Range<Position>, text: &str) -> Position {
+        let Range { start, end } = range;
+        let text_after_end = self.lines[end.row][end.column..].to_string();
+        let mut new_lines = text.split('\n');
+        self.lines[start.row].truncate(start.column);
+        self.lines[start.row].push_str(new_lines.next().unwrap_or_default());
+        let new_lines: Vec<String> = new_lines.map(str::to_string).collect();
+        let row = start.row + new_lines.len();
+        self.lines.splice(start.row + 1..=end.row, new_lines);
+        let cursor = Position::new(row, self.lines[row].len());
+        self.lines[row].push_str(&text_after_end);
+        cursor
+    }
+}
 
-        if start.row == end.row {
-            self.lines[start.row].replace_range(start.column..end.column, "");
-        } else {
-            let text_after_end = self.lines[end.row][end.column..].to_string();
-            self.lines.drain(start.row + 1..=end.row);
-            self.lines[start.row].truncate(start.column);
-            self.lines[start.row].push_str(&text_after_end);
-        }
-        self.modified = true;
+fn end_after(start: Position, text: &str) -> Position {
+    match text.rsplit_once('\n') {
+        Some((before, last_line)) => Position::new(
+            start.row + before.matches('\n').count() + 1,
+            last_line.len(),
+        ),
+        None => Position::new(start.row, start.column + text.len()),
     }
 }
 
@@ -213,7 +291,26 @@ mod tests {
     use super::*;
 
     fn text_of(buffer: &Buffer) -> String {
-        buffer.lines.join("\n")
+        buffer.text_in(Position::default()..buffer.last_position())
+    }
+
+    fn insert(buffer: &mut Buffer, at: Position, text: &str, kind: EditKind) -> Position {
+        buffer.edit(at..at, text, kind)
+    }
+
+    fn type_text(buffer: &mut Buffer, mut at: Position, text: &str) -> Position {
+        for character in text.chars() {
+            at = insert(buffer, at, &character.to_string(), EditKind::Typing);
+        }
+        at
+    }
+
+    fn backspace(buffer: &mut Buffer, at: Position) -> Position {
+        buffer.edit(
+            buffer.previous_position(at)..at,
+            "",
+            EditKind::DeleteBackward,
+        )
     }
 
     #[test]
@@ -249,7 +346,7 @@ mod tests {
     #[test]
     fn insert_text_in_the_middle_of_a_line() {
         let mut buffer = Buffer::from_text("hello world");
-        let cursor = buffer.insert(Position::new(0, 5), ",");
+        let cursor = insert(&mut buffer, Position::new(0, 5), ",", EditKind::Typing);
         assert_eq!(text_of(&buffer), "hello, world");
         assert_eq!(cursor, Position::new(0, 6));
         assert!(buffer.is_modified());
@@ -258,15 +355,16 @@ mod tests {
     #[test]
     fn inserting_nothing_does_not_mark_buffer_modified() {
         let mut buffer = Buffer::from_text("abc");
-        let cursor = buffer.insert(Position::new(0, 1), "");
+        let cursor = insert(&mut buffer, Position::new(0, 1), "", EditKind::Typing);
         assert_eq!(cursor, Position::new(0, 1));
         assert!(!buffer.is_modified());
+        assert_eq!(buffer.undo(), None);
     }
 
     #[test]
     fn insert_newline_splits_the_line() {
         let mut buffer = Buffer::from_text("hello world");
-        let cursor = buffer.insert(Position::new(0, 5), "\n");
+        let cursor = insert(&mut buffer, Position::new(0, 5), "\n", EditKind::Other);
         assert_eq!(text_of(&buffer), "hello\n world");
         assert_eq!(cursor, Position::new(1, 0));
     }
@@ -274,31 +372,68 @@ mod tests {
     #[test]
     fn insert_multiple_lines() {
         let mut buffer = Buffer::from_text("ad");
-        let cursor = buffer.insert(Position::new(0, 1), "b\nc\nX");
+        let cursor = insert(&mut buffer, Position::new(0, 1), "b\nc\nX", EditKind::Other);
         assert_eq!(text_of(&buffer), "ab\nc\nXd");
         assert_eq!(cursor, Position::new(2, 1));
     }
 
     #[test]
-    fn delete_backward_removes_previous_character() {
-        let mut buffer = Buffer::from_text("abc");
-        let cursor = buffer.delete_backward(Position::new(0, 2));
-        assert_eq!(text_of(&buffer), "ac");
+    fn inserted_windows_line_endings_are_normalized() {
+        let mut buffer = Buffer::from_text("ad");
+        let cursor = insert(&mut buffer, Position::new(0, 1), "b\r\nc", EditKind::Other);
+        assert_eq!(text_of(&buffer), "ab\ncd");
+        assert_eq!(cursor, Position::new(1, 1));
+    }
+
+    #[test]
+    fn edit_replaces_a_range_across_lines() {
+        let mut buffer = Buffer::from_text("one\ntwo\nthree");
+        let cursor = buffer.edit(
+            Position::new(0, 1)..Position::new(2, 2),
+            "X\nY",
+            EditKind::Other,
+        );
+        assert_eq!(text_of(&buffer), "oX\nYree");
+        assert_eq!(cursor, Position::new(1, 1));
+    }
+
+    #[test]
+    fn edit_accepts_a_reversed_range() {
+        let mut buffer = Buffer::from_text("abcd");
+        let cursor = buffer.edit(
+            Position::new(0, 3)..Position::new(0, 1),
+            "",
+            EditKind::Other,
+        );
+        assert_eq!(text_of(&buffer), "ad");
         assert_eq!(cursor, Position::new(0, 1));
     }
 
     #[test]
-    fn delete_backward_at_line_start_joins_lines() {
+    fn text_in_spans_lines() {
+        let buffer = Buffer::from_text("one\ntwo\nthree");
+        assert_eq!(
+            buffer.text_in(Position::new(0, 1)..Position::new(2, 2)),
+            "ne\ntwo\nth"
+        );
+        assert_eq!(
+            buffer.text_in(Position::new(1, 1)..Position::new(1, 3)),
+            "wo"
+        );
+    }
+
+    #[test]
+    fn backspace_at_line_start_joins_lines() {
         let mut buffer = Buffer::from_text("ab\ncd");
-        let cursor = buffer.delete_backward(Position::new(1, 0));
+        let cursor = backspace(&mut buffer, Position::new(1, 0));
         assert_eq!(text_of(&buffer), "abcd");
         assert_eq!(cursor, Position::new(0, 2));
     }
 
     #[test]
-    fn delete_backward_at_buffer_start_does_nothing() {
+    fn backspace_at_buffer_start_does_nothing() {
         let mut buffer = Buffer::from_text("ab");
-        let cursor = buffer.delete_backward(Position::new(0, 0));
+        let cursor = backspace(&mut buffer, Position::new(0, 0));
         assert_eq!(text_of(&buffer), "ab");
         assert_eq!(cursor, Position::new(0, 0));
         assert!(!buffer.is_modified());
@@ -307,18 +442,93 @@ mod tests {
     #[test]
     fn delete_forward_at_line_end_joins_lines() {
         let mut buffer = Buffer::from_text("ab\ncd");
-        let cursor = buffer.delete_forward(Position::new(0, 2));
+        let at = Position::new(0, 2);
+        let cursor = buffer.edit(at..buffer.next_position(at), "", EditKind::DeleteForward);
         assert_eq!(text_of(&buffer), "abcd");
         assert_eq!(cursor, Position::new(0, 2));
     }
 
     #[test]
-    fn deletes_whole_grapheme_not_single_byte() {
+    fn backspace_deletes_whole_grapheme_not_single_byte() {
         let mut buffer = Buffer::from_text("ae\u{301}b");
         let after_accent = 1 + "e\u{301}".len();
-        let cursor = buffer.delete_backward(Position::new(0, after_accent));
+        let cursor = backspace(&mut buffer, Position::new(0, after_accent));
         assert_eq!(text_of(&buffer), "ab");
         assert_eq!(cursor, Position::new(0, 1));
+    }
+
+    #[test]
+    fn undo_and_redo_round_trip() {
+        let mut buffer = Buffer::from_text("one\ntwo\nthree");
+        buffer.edit(
+            Position::new(0, 1)..Position::new(2, 2),
+            "X",
+            EditKind::Other,
+        );
+
+        assert_eq!(buffer.undo(), Some(Position::new(2, 2)));
+        assert_eq!(text_of(&buffer), "one\ntwo\nthree");
+        assert_eq!(buffer.undo(), None);
+
+        assert_eq!(buffer.redo(), Some(Position::new(0, 2)));
+        assert_eq!(text_of(&buffer), "oXree");
+        assert_eq!(buffer.redo(), None);
+    }
+
+    #[test]
+    fn typing_is_undone_as_one_step() {
+        let mut buffer = Buffer::from_text("ab");
+        type_text(&mut buffer, Position::new(0, 1), "xyz");
+        assert_eq!(text_of(&buffer), "axyzb");
+
+        assert_eq!(buffer.undo(), Some(Position::new(0, 1)));
+        assert_eq!(text_of(&buffer), "ab");
+        assert!(!buffer.is_modified());
+    }
+
+    #[test]
+    fn consecutive_backspaces_are_undone_as_one_step() {
+        let mut buffer = Buffer::from_text("abcd");
+        let cursor = backspace(&mut buffer, Position::new(0, 4));
+        backspace(&mut buffer, cursor);
+        assert_eq!(text_of(&buffer), "ab");
+
+        assert_eq!(buffer.undo(), Some(Position::new(0, 4)));
+        assert_eq!(text_of(&buffer), "abcd");
+    }
+
+    #[test]
+    fn typing_elsewhere_starts_a_new_undo_step() {
+        let mut buffer = Buffer::from_text("ab");
+        type_text(&mut buffer, Position::new(0, 0), "x");
+        type_text(&mut buffer, Position::new(0, 3), "y");
+        assert_eq!(text_of(&buffer), "xaby");
+
+        buffer.undo();
+        assert_eq!(text_of(&buffer), "xab");
+        buffer.undo();
+        assert_eq!(text_of(&buffer), "ab");
+    }
+
+    #[test]
+    fn a_new_edit_clears_redo() {
+        let mut buffer = Buffer::from_text("");
+        type_text(&mut buffer, Position::default(), "a");
+        buffer.undo();
+        type_text(&mut buffer, Position::default(), "b");
+        assert_eq!(buffer.redo(), None);
+        assert_eq!(text_of(&buffer), "b");
+    }
+
+    #[test]
+    fn undoing_every_edit_clears_the_modified_flag() {
+        let mut buffer = Buffer::from_text("ab");
+        type_text(&mut buffer, Position::new(0, 2), "c");
+        assert!(buffer.is_modified());
+        buffer.undo();
+        assert!(!buffer.is_modified());
+        buffer.redo();
+        assert!(buffer.is_modified());
     }
 
     #[test]

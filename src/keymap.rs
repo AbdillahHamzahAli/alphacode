@@ -19,6 +19,8 @@ actions!(
         Delete,
         Newline,
         Tab,
+        Undo,
+        Redo,
     ]
 );
 
@@ -42,5 +44,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("delete", Delete, editor),
         KeyBinding::new("enter", Newline, editor),
         KeyBinding::new("tab", Tab, editor),
+        KeyBinding::new("ctrl-z", Undo, editor),
+        KeyBinding::new("ctrl-shift-z", Redo, editor),
+        KeyBinding::new("ctrl-y", Redo, editor),
     ]
 }

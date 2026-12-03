@@ -3,7 +3,7 @@ use gpui::{
     UniformListScrollHandle, Window, div, font, prelude::*, px, rgb, uniform_list,
 };
 
-use crate::buffer::{Buffer, TAB_WIDTH};
+use crate::buffer::{Buffer, EditKind, TAB_WIDTH};
 use crate::cursor::Cursor;
 use crate::keymap::*;
 
@@ -97,23 +97,37 @@ impl Editor {
     }
 
     fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
-        let new_position = self.buffer.delete_backward(self.cursor.position());
-        self.cursor.set_position(new_position);
-        self.after_cursor_moved(cx);
+        let end = self.cursor.position();
+        let start = self.buffer.previous_position(end);
+        self.edit(start..end, "", EditKind::DeleteBackward, cx);
     }
 
     fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
-        let new_position = self.buffer.delete_forward(self.cursor.position());
-        self.cursor.set_position(new_position);
-        self.after_cursor_moved(cx);
+        let start = self.cursor.position();
+        let end = self.buffer.next_position(start);
+        self.edit(start..end, "", EditKind::DeleteForward, cx);
     }
 
     fn newline(&mut self, _: &Newline, _: &mut Window, cx: &mut Context<Self>) {
-        self.insert("\n", cx);
+        self.insert("\n", EditKind::Other, cx);
     }
 
     fn tab(&mut self, _: &Tab, _: &mut Window, cx: &mut Context<Self>) {
-        self.insert(&" ".repeat(TAB_WIDTH), cx);
+        self.insert(&" ".repeat(TAB_WIDTH), EditKind::Other, cx);
+    }
+
+    fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(position) = self.buffer.undo() {
+            self.cursor.set_position(position);
+            self.after_cursor_moved(cx);
+        }
+    }
+
+    fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(position) = self.buffer.redo() {
+            self.cursor.set_position(position);
+            self.after_cursor_moved(cx);
+        }
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -128,12 +142,23 @@ impl Editor {
             return;
         }
 
-        self.insert(typed_text, cx);
+        self.insert(typed_text, EditKind::Typing, cx);
         cx.stop_propagation();
     }
 
-    fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
-        let new_position = self.buffer.insert(self.cursor.position(), text);
+    fn insert(&mut self, text: &str, kind: EditKind, cx: &mut Context<Self>) {
+        let position = self.cursor.position();
+        self.edit(position..position, text, kind, cx);
+    }
+
+    fn edit(
+        &mut self,
+        range: std::ops::Range<crate::buffer::Position>,
+        text: &str,
+        kind: EditKind,
+        cx: &mut Context<Self>,
+    ) {
+        let new_position = self.buffer.edit(range, text, kind);
         self.cursor.set_position(new_position);
         self.after_cursor_moved(cx);
     }
@@ -257,6 +282,8 @@ impl Render for Editor {
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::tab))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
             .on_key_down(cx.listener(Self::on_key_down))
             .size_full()
             .flex()
