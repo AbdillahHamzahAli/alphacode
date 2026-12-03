@@ -1,5 +1,5 @@
 use std::fmt::Display;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gpui::{
     Action, App, ClipboardItem, Context, Div, FocusHandle, Focusable, KeyDownEvent, MouseButton,
@@ -198,6 +198,9 @@ impl Editor {
             editor
                 .update(cx, |editor, cx| {
                     let result = path.and_then(|path| editor.buffer.save_as(path));
+                    if result.is_ok() {
+                        cx.emit(EditorEvent::PathChanged);
+                    }
                     editor.show_result("save", result, cx);
                 })
                 .ok();
@@ -206,6 +209,34 @@ impl Editor {
     }
 
     fn open(&mut self, _: &Open, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen_paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn_in(window, async move |editor, cx| {
+            let path = match chosen_paths.await {
+                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                    Some(path) => path,
+                    None => return,
+                },
+                Ok(Err(error)) => {
+                    editor
+                        .update(cx, |editor, cx| editor.show_result("open", Err(error), cx))
+                        .ok();
+                    return;
+                }
+                Ok(Ok(None)) | Err(_) => return,
+            };
+            editor
+                .update_in(cx, |editor, window, cx| editor.open_path(path, window, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let modified = self.buffer.is_modified();
         cx.spawn_in(window, async move |editor, cx| {
             if modified {
@@ -219,29 +250,14 @@ impl Editor {
                     return;
                 }
             }
-            let options = PathPromptOptions {
-                files: true,
-                directories: false,
-                multiple: false,
-                prompt: None,
-            };
-            let Ok(chosen_paths) = cx.update(|_, cx| cx.prompt_for_paths(options)) else {
-                return;
-            };
-            let opened = match chosen_paths.await {
-                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
-                    Some(path) => Buffer::open(path),
-                    None => return,
-                },
-                Ok(Err(error)) => Err(std::io::Error::other(error)),
-                Ok(Ok(None)) | Err(_) => return,
-            };
+            let opened = Buffer::open(path);
             editor
                 .update(cx, |editor, cx| match opened {
                     Ok(buffer) => {
                         editor.buffer = buffer;
                         editor.cursor = Cursor::default();
                         editor.after_cursor_moved(cx);
+                        cx.emit(EditorEvent::PathChanged);
                     }
                     Err(error) => editor.show_result("open", Err(error), cx),
                 })
@@ -391,6 +407,12 @@ impl Editor {
             .child(line_and_column)
     }
 }
+
+pub enum EditorEvent {
+    PathChanged,
+}
+
+impl gpui::EventEmitter<EditorEvent> for Editor {}
 
 impl Focusable for Editor {
     fn focus_handle(&self, _: &App) -> FocusHandle {
